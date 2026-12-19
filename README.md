@@ -23,6 +23,14 @@ A standalone, drop-in optimized build of [Nightcap](https://github.com/CoderDayt
 
 ## Install
 
+### One-line install
+
+```bash
+mkdir -p ~/.local/opt && curl -fsSL https://github.com/purrguy/nightcap-optimized/releases/latest/download/nightcap-optimized-linux-x86_64.zip -o /tmp/nightcap-optimized.zip && unzip -q -o /tmp/nightcap-optimized.zip -d ~/.local/opt && ~/.local/opt/nightcap-optimized/install.sh && rm /tmp/nightcap-optimized.zip
+```
+
+### Manual install
+
 1. Download `nightcap-optimized-linux-x86_64.zip` from the download page or GitHub Releases.
 2. Extract it somewhere permanent:
    ```bash
