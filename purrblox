@@ -1,0 +1,860 @@
+#!/usr/bin/env bash
+# purrblox (nightcap alias) - standalone optimized launcher for the verified Purrblox runtime.
+# Purrblox is self-contained: no executor, no injection, no preloads; just the
+# optimized Roblox client.
+#
+# The installer provides both the `purrblox` and `nightcap` commands.
+#
+# Scope and safety:
+#   * Only reads/executes runtime/AppDir/AppRun and the pinned engine directory.
+#   * Keeps Roblox's profile (GlobalBasicSettings, auth, LocalStorage, rbx-storage.db)
+#     persistent on disk under ~/.local/share/purrblox/<profile>, while bulky
+#     asset/OTA decompression caches live ephemerally in /tmp/purrblox-$UID.
+#   * Writes only inside the persistent profile root, the tmpfs cache dir
+#     (/tmp/purrblox-$UID), the small config dir (~/.config/purrblox),
+#     and the bounded shader-cache dir (~/.cache/purrblox).
+#   * One-time migration moves old ~/.local/share|.config|.cache/nightcap-optimized
+#     directories to the new purrblox names when the new path does not exist.
+#   * Never looks for, signals, attaches to, or otherwise touches Sober/Main.
+#   * Does not modify AppDir, engines, or the launcher files.
+#
+# Quick examples:
+#   purrblox                              # windowed Purrblox with pinned engine
+#   purrblox --play                       # skip launcher, start game window
+#   purrblox --headless                   # forward headless mode
+#   purrblox roblox://placeId=...         # forward Roblox URI
+#   PURRBLOX_MANGOHUD=1 purrblox          # enable MangoHud if installed
+#   purrblox --dry-run --headless         # print plan/environment without launching
+#   purrblox --fresh-profile              # new timestamped tmpfs profile (cold caches)
+#
+# Wrapper flags (stripped before passing remaining args to the client):
+#   -h, --help, --wrapper-help   show this help and exit
+#   --dry-run                    print resolved command/env and exit (no launch)
+#   --fresh-profile              use a new timestamped tmpfs profile (does not touch saved settings)
+#   --no-gamemode                do not wrap with gamemoderun
+#   --mangohud / --no-mangohud   force enable/disable MangoHud wrapper
+#
+# Useful environment variables (all optional):
+#   PURRBLOX_ROOT            persistent profile base dir (default ${XDG_DATA_HOME:-~/.local/share}/purrblox)
+#   PURRBLOX_TMP_ROOT        tmpfs dir for fresh profiles/bulky caches (default ${TMPDIR:-/tmp}/purrblox-$UID)
+#   PURRBLOX_PERSIST_PROFILE 1 (default) saves Roblox settings; 0 uses an ephemeral tmpfs profile
+#   PURRBLOX_PROFILE         profile name (default "default"; [A-Za-z0-9._-]+)
+#   PURRBLOX_CONFIG_FILE     use this config.yaml instead of ~/.config/purrblox/config.yaml
+#   PURRBLOX_CONFIG_DIR      persistent config dir (default ${XDG_CONFIG_HOME:-~/.config}/purrblox)
+#   PURRBLOX_CACHE_DIR       persistent shader cache dir (default ${XDG_CACHE_HOME:-~/.cache}/purrblox)
+#   PURRBLOX_PERSIST_CACHE   1 (default) shares bounded shader caches across reboots; 0 uses tmpfs
+#   PURRBLOX_DEFAULT_FFLAGS  1 (default) creates safe perf FFlags once if fflags.json is absent
+#   PURRBLOX_USE_PINNED_ENGINE  1 (default) or 0 to disable auto --roblox-lib
+#   PURRBLOX_ENGINE_DIR      pinned engine dir (default runtime/engines/2.748.1527/prepared)
+#   PURRBLOX_GAMEMODE        auto (default), 1/on or 0/off for gamemoderun wrapping
+#   PURRBLOX_MANGOHUD        1 to wrap with MangoHud/mangohud if available (default 0)
+#   PURRBLOX_VKBASALT        1 to enable vkBasalt if available (default 0)
+#   PURRBLOX_NICE            nice value to try without GameMode (e.g. -5; best effort)
+#   PURRBLOX_IONICE          "auto" (default best-effort RT) or 0 to skip ionice
+#   PURRBLOX_PUMP_REST       sleep|tpause|spin -> MOCKTAIL_ENGINE_PUMP_REST
+#   PURRBLOX_VERBOSE         1 to print profile/tool diagnostics to stderr
+#   PURRBLOX_DRY_RUN         1 same as --dry-run
+#
+# Auto-update:
+#   On launch, checks the latest GitHub release at most once every 6 hours,
+#   downloads the release zip, verifies SHA256SUMS, atomically replaces this
+#   bundle and relaunches. Profiles/config outside the bundle are untouched.
+#   --update                     check for and install an update now, then exit
+#   --no-update                  skip the update check for this launch
+#
+# Update environment variables (optional):
+#   PURRBLOX_AUTO_UPDATE     1 (default) or 0 to disable automatic checks
+#   PURRBLOX_UPDATE_INTERVAL seconds between automatic checks (default 21600)
+#   PURRBLOX_UPDATE_REPO     GitHub repo (default purrguy/purrblox)
+#   PURRBLOX_UPDATE_TAG      override latest release tag (testing)
+#   PURRBLOX_UPDATE_BASE_URL override release download base URL (testing)
+#   PURRBLOX_UPDATE_ASSET    release asset filename
+#   PURRBLOX_UPDATE_STAMP    override update-check timestamp file
+#
+# Legacy NIGHTCAP_OPT_* spellings of these variables are accepted as aliases.
+#
+# The Roblox client's own MOCKTAIL_* environment variables are respected and win over
+# values in config.yaml (for example MOCKTAIL_VSYNC, MOCKTAIL_FRAME_RATE_LIMIT,
+# MOCKTAIL_ENGINE_PUMP_REST, MOCKTAIL_SMALL_TEXTURE_UPSCALE,
+# MOCKTAIL_DISCORD_RPC_ENABLED, MOCKTAIL_CLIENT_SETTINGS_OVERRIDES_JSON).
+
+set -u
+umask 077
+
+# Standalone Purrblox is injection-free. Never inherit a caller's LD_PRELOAD or
+# Sharun preload permission. Optional gamemoderun/MangoHud wrapping is re-enabled
+# below only when that specific tool is installed and chosen.
+unset LD_PRELOAD SHARUN_ALLOW_LD_PRELOAD
+
+# Accept legacy NIGHTCAP_OPT_* variables as aliases for PURRBLOX_*.
+for _purrblox_var in \
+  APPRUN ENGINE_DIR DRY_RUN VERBOSE ROOT TMP_ROOT PROFILE PERSIST_PROFILE \
+  CONFIG_FILE CONFIG_DIR CACHE_DIR PERSIST_CACHE DEFAULT_FFLAGS \
+  USE_PINNED_ENGINE GAMEMODE MANGOHUD VKBASALT NICE IONICE PUMP_REST \
+  AUTO_UPDATE UPDATE_INTERVAL UPDATE_REPO UPDATE_TAG UPDATE_BASE_URL \
+  UPDATE_ASSET UPDATE_STAMP CLIENT_SETTINGS_MAX_AGE_S \
+  CLIENT_SETTINGS_BACKGROUND_REFRESH CLIENT_SETTINGS_REFRESH_INTERVAL_S; do
+  _purrblox_new="PURRBLOX_${_purrblox_var}"
+  _purrblox_old="NIGHTCAP_OPT_${_purrblox_var}"
+  if [ -z "${!_purrblox_new:-}" ] && [ -n "${!_purrblox_old:-}" ]; then
+    export "${_purrblox_new}=${!_purrblox_old}"
+  fi
+done
+unset _purrblox_var _purrblox_new _purrblox_old
+
+SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd -- "$(dirname -- "$SCRIPT_PATH")" >/dev/null 2>&1 && pwd -P)"
+APPRUN="${PURRBLOX_APPRUN:-$SCRIPT_DIR/runtime/AppDir/AppRun}"
+ENGINE_DIR="${PURRBLOX_ENGINE_DIR:-$SCRIPT_DIR/engines/2.748.1527/prepared}"
+
+usage() {
+  awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"
+}
+
+truthy() {
+  case "${1:-}" in
+    1|true|TRUE|yes|YES|on|ON) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+set_default() {
+  local name="$1" value="$2"
+  if [ -z "${!name:-}" ]; then
+    export "$name=$value"
+  fi
+}
+
+DRY_RUN="${PURRBLOX_DRY_RUN:-0}"
+VERBOSE="${PURRBLOX_VERBOSE:-0}"
+FRESH=0
+NO_GAMEMODE=0
+FORCE_MANGOHUD=0
+NO_MANGOHUD=0
+NO_UPDATE=0
+FORCE_UPDATE=0
+UPDATE_APPLIED=0
+PASS_ARGS=()
+
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help|--wrapper-help) usage; exit 0 ;;
+    --dry-run) DRY_RUN=1 ;;
+    --fresh-profile) FRESH=1 ;;
+    --no-gamemode) NO_GAMEMODE=1 ;;
+    --mangohud) FORCE_MANGOHUD=1 ;;
+    --no-mangohud) NO_MANGOHUD=1 ;;
+    --no-update) NO_UPDATE=1 ;;
+    --update) FORCE_UPDATE=1 ;;
+    *) PASS_ARGS+=("$arg") ;;
+  esac
+done
+
+# ---------------------------------------------------------------------------
+# Auto-update (GitHub Releases + SHA256SUMS verification)
+# ---------------------------------------------------------------------------
+update_touch_stamp() {
+  local path="$1" ts="$2"
+  mkdir -p "$(dirname "$path")" 2>/dev/null || true
+  printf '%s\n' "$ts" > "$path" 2>/dev/null || true
+}
+
+run_update_check() {
+  local force="${1:-0}"
+  if [ "$NO_UPDATE" = 1 ]; then
+    return 0
+  fi
+  if [ "$force" != 1 ] && [ "$DRY_RUN" = 1 ]; then
+    return 0
+  fi
+  if [ "$force" != 1 ] && ! truthy "${PURRBLOX_AUTO_UPDATE:-1}"; then
+    return 0
+  fi
+
+  local cur_ver="0.0.0"
+  if [ -r "$SCRIPT_DIR/VERSION" ]; then
+    cur_ver="$(tr -d ' \t\r\n' < "$SCRIPT_DIR/VERSION" 2>/dev/null || true)"
+  fi
+  [ -n "$cur_ver" ] || cur_ver="0.0.0"
+
+  if ! command -v curl >/dev/null 2>&1 || ! command -v unzip >/dev/null 2>&1 || ! command -v sha256sum >/dev/null 2>&1; then
+    if [ "$force" = 1 ]; then
+      echo "purrblox: updater requires curl, unzip and sha256sum" >&2
+      return 1
+    fi
+    return 0
+  fi
+
+  local cache_home="${XDG_CACHE_HOME:-$HOME/.cache}"
+  local stamp_file="${PURRBLOX_UPDATE_STAMP:-$cache_home/purrblox/update-check}"
+  local interval="${PURRBLOX_UPDATE_INTERVAL:-21600}"
+  case "$interval" in ''|*[!0-9]*) interval=21600 ;; esac
+  local now
+  now="$(date +%s)"
+  if [ "$force" != 1 ] && [ -r "$stamp_file" ]; then
+    local last
+    last="$(tr -d ' \t\r\n' < "$stamp_file" 2>/dev/null || echo 0)"
+    case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    if [ "$last" -gt 0 ] && [ $((now - last)) -lt "$interval" ]; then
+      return 0
+    fi
+  fi
+
+  local repo="${PURRBLOX_UPDATE_REPO:-purrguy/purrblox}"
+  local raw_tag="${PURRBLOX_UPDATE_TAG:-}"
+  if [ -z "$raw_tag" ]; then
+    local latest_url
+    latest_url="$(curl -fsSL --connect-timeout 4 --max-time 12 -o /dev/null -w '%{url_effective}' "https://github.com/${repo}/releases/latest" 2>/dev/null || true)"
+    raw_tag="${latest_url##*/}"
+  fi
+  case "$raw_tag" in
+    ''|*/*|*' '*)
+      if [ "$force" = 1 ]; then echo "purrblox: could not determine latest release." >&2; return 1; fi
+      update_touch_stamp "$stamp_file" "$now"
+      return 0
+      ;;
+  esac
+  local new_ver="${raw_tag#v}"
+  new_ver="${new_ver#V}"
+  case "$new_ver" in
+    ''|*[!A-Za-z0-9._+-]*)
+      if [ "$force" = 1 ]; then echo "purrblox: unsupported release version '$raw_tag'." >&2; return 1; fi
+      update_touch_stamp "$stamp_file" "$now"
+      return 0
+      ;;
+  esac
+
+  if [ "$new_ver" = "$cur_ver" ] || [ "$(printf '%s\n%s\n' "$cur_ver" "$new_ver" | sort -V | tail -n1)" != "$new_ver" ]; then
+    update_touch_stamp "$stamp_file" "$now"
+    if [ "$force" = 1 ]; then
+      echo "purrblox: already up to date (v$cur_ver)."
+    fi
+    return 0
+  fi
+
+  local parent base_name
+  parent="$(dirname "$SCRIPT_DIR")"
+  base_name="$(basename "$SCRIPT_DIR")"
+  if [ ! -w "$parent" ]; then
+    echo "purrblox: update v$new_ver is available, but $parent is not writable; skipping auto-update." >&2
+    update_touch_stamp "$stamp_file" "$now"
+    return 0
+  fi
+
+  local asset="${PURRBLOX_UPDATE_ASSET:-purrblox-linux-x86_64.zip}"
+  local base_url="${PURRBLOX_UPDATE_BASE_URL:-https://github.com/${repo}/releases/download}"
+  base_url="${base_url%/}"
+  local sums_url="${base_url}/${raw_tag}/SHA256SUMS"
+  local zip_url="${base_url}/${raw_tag}/${asset}"
+
+  local tmp
+  tmp="$(mktemp -d "$parent/.${base_name}.update.XXXXXX" 2>/dev/null || true)"
+  if [ -z "$tmp" ] || [ ! -d "$tmp" ]; then
+    if [ "$force" = 1 ]; then echo "purrblox: could not create update temp directory." >&2; return 1; fi
+    return 0
+  fi
+
+  echo "purrblox: update available: v$cur_ver -> v$new_ver" >&2
+  local sums_file="$tmp/SHA256SUMS"
+  if ! curl -fsSL --connect-timeout 8 --max-time 30 -o "$sums_file" "$sums_url" 2>/dev/null; then
+    echo "purrblox: could not fetch update SHA256SUMS; continuing with v$cur_ver." >&2
+    rm -rf "$tmp"
+    update_touch_stamp "$stamp_file" "$now"
+    return 1
+  fi
+  local expected
+  expected="$(awk -v a="$asset" 'NF>=2 { f=$2; sub(/^\*/, "", f); if (f==a || f==("./" a)) { print $1; exit } }' "$sums_file")"
+  if [[ ! "$expected" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo "purrblox: SHA256SUMS has no valid entry for $asset; update cancelled." >&2
+    rm -rf "$tmp"
+    update_touch_stamp "$stamp_file" "$now"
+    return 1
+  fi
+
+  local zip_file="$tmp/$asset"
+  echo "purrblox: downloading update v$new_ver..." >&2
+  local -a curl_progress=(-fsSL)
+  if [ -t 2 ]; then
+    curl_progress=(-fL --show-error --progress-bar)
+  fi
+  if ! curl "${curl_progress[@]}" --retry 2 --retry-delay 2 --connect-timeout 10 -o "$zip_file" "$zip_url"; then
+    echo "purrblox: update download failed; continuing with v$cur_ver." >&2
+    rm -rf "$tmp"
+    update_touch_stamp "$stamp_file" "$now"
+    return 1
+  fi
+  local actual
+  actual="$(sha256sum "$zip_file" | awk '{print $1}')"
+  if [ "${actual,,}" != "${expected,,}" ]; then
+    echo "purrblox: update checksum mismatch; update cancelled." >&2
+    rm -rf "$tmp"
+    update_touch_stamp "$stamp_file" "$now"
+    return 1
+  fi
+
+  mkdir -p "$tmp/extract"
+  if ! unzip -q "$zip_file" -d "$tmp/extract" >/dev/null 2>&1; then
+    echo "purrblox: could not extract update package; update cancelled." >&2
+    rm -rf "$tmp"
+    update_touch_stamp "$stamp_file" "$now"
+    return 1
+  fi
+  rm -f "$zip_file"
+  local new_dir="$tmp/extract/$base_name"
+  if [ ! -d "$new_dir" ]; then
+    new_dir="$(find "$tmp/extract" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -n1 || true)"
+  fi
+  if [ -z "$new_dir" ] || [ ! -d "$new_dir" ] \
+     || [ ! -x "$new_dir/purrblox" ] \
+     || [ ! -x "$new_dir/runtime/AppDir/AppRun" ] \
+     || [ ! -f "$new_dir/engines/2.748.1527/prepared/libroblox.so" ] \
+     || [ ! -f "$new_dir/install.sh" ]; then
+    echo "purrblox: downloaded update package is incomplete; update cancelled." >&2
+    rm -rf "$tmp"
+    update_touch_stamp "$stamp_file" "$now"
+    return 1
+  fi
+  printf '%s\n' "$new_ver" > "$new_dir/VERSION"
+  chmod +x "$new_dir/purrblox" "$new_dir/install.sh" "$new_dir/runtime/AppDir/AppRun" 2>/dev/null || true
+
+  local backup="$parent/.${base_name}.update-backup.$$"
+  rm -rf "$backup" 2>/dev/null || true
+  local orig_pwd="$PWD"
+  cd "$parent" || { rm -rf "$tmp"; return 1; }
+  if ! mv "$SCRIPT_DIR" "$backup"; then
+    echo "purrblox: could not stage update; continuing with v$cur_ver." >&2
+    cd "$orig_pwd" 2>/dev/null || cd / || true
+    rm -rf "$tmp"
+    return 1
+  fi
+  if ! mv "$new_dir" "$SCRIPT_DIR"; then
+    echo "purrblox: could not install update; restoring v$cur_ver." >&2
+    mv "$backup" "$SCRIPT_DIR" 2>/dev/null || true
+    cd "$orig_pwd" 2>/dev/null || cd / || true
+    rm -rf "$tmp"
+    return 1
+  fi
+  cd "$orig_pwd" 2>/dev/null || cd "$SCRIPT_DIR" 2>/dev/null || true
+  rm -rf "$backup" "$tmp"
+  update_touch_stamp "$stamp_file" "$now"
+  UPDATE_APPLIED=1
+  echo "purrblox: updated to v$new_ver." >&2
+  return 0
+}
+
+UPDATE_RC=0
+run_update_check "$FORCE_UPDATE" || UPDATE_RC=$?
+if [ "$FORCE_UPDATE" = 1 ]; then
+  exit "$UPDATE_RC"
+fi
+if [ "$UPDATE_APPLIED" = 1 ]; then
+  exec "$SCRIPT_DIR/purrblox" "$@"
+fi
+
+if [ ! -x "$APPRUN" ]; then
+  echo "purrblox: runtime AppRun not found or not executable: $APPRUN" >&2
+  exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Profiles: persistent settings on disk, heavy caches in tmpfs
+# ---------------------------------------------------------------------------
+# Capture the user's real XDG roots before redirecting XDG env.
+UID_NUM="$(id -u)"
+USER_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+USER_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+USER_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+
+# One-time migration of saved profiles/config/cache from the old project name.
+# Explicit PURRBLOX_* directory overrides are never moved.
+migrate_legacy_dir() {
+  local old="$1" new="$2"
+  [ -d "$old" ] || return 0
+  [ -e "$new" ] && return 0
+  mkdir -p "$(dirname "$new")" 2>/dev/null || true
+  mv -- "$old" "$new" 2>/dev/null || true
+}
+if [ "$FRESH" = 0 ]; then
+  if [ -z "${PURRBLOX_ROOT:-}" ]; then
+    migrate_legacy_dir "$USER_DATA_HOME/nightcap-optimized" "$USER_DATA_HOME/purrblox"
+  fi
+  if [ -z "${PURRBLOX_CONFIG_DIR:-}" ]; then
+    migrate_legacy_dir "$USER_CONFIG_HOME/nightcap-optimized" "$USER_CONFIG_HOME/purrblox"
+  fi
+  if [ -z "${PURRBLOX_CACHE_DIR:-}" ]; then
+    migrate_legacy_dir "$USER_CACHE_HOME/nightcap-optimized" "$USER_CACHE_HOME/purrblox"
+  fi
+fi
+
+PROFILE_NAME="${PURRBLOX_PROFILE:-default}"
+case "$PROFILE_NAME" in
+  ""|.|..|*[!A-Za-z0-9._-]*)
+    echo "purrblox: invalid PURRBLOX_PROFILE '$PROFILE_NAME' (use [A-Za-z0-9._-]+)" >&2
+    exit 2
+    ;;
+esac
+TMP_BASE="${PURRBLOX_TMP_ROOT:-${TMPDIR:-/tmp}/purrblox-$UID_NUM}"
+PERSIST_PROFILE=0
+if truthy "$FRESH"; then
+  # Throwaway profile: never reads/writes saved Roblox settings or auth.
+  PROFILE_BASE="$TMP_BASE"
+  PROFILE_DIR="$PROFILE_BASE/${PROFILE_NAME}-fresh-$(date +%Y%m%d-%H%M%S)-$$"
+elif truthy "${PURRBLOX_PERSIST_PROFILE:-1}"; then
+  PROFILE_BASE="${PURRBLOX_ROOT:-$USER_DATA_HOME/purrblox}"
+  PROFILE_DIR="$PROFILE_BASE/$PROFILE_NAME"
+  PERSIST_PROFILE=1
+else
+  PROFILE_BASE="$TMP_BASE"
+  PROFILE_DIR="$PROFILE_BASE/$PROFILE_NAME"
+fi
+
+mkdir -p \
+  "$PROFILE_DIR/config/mocktail" \
+  "$PROFILE_DIR/data/mocktail/android/data/files" \
+  "$PROFILE_DIR/cache/mocktail/graphics" \
+  "$PROFILE_DIR/cache/mesa_shader_cache" \
+  "$PROFILE_DIR/state/mocktail"
+chmod 700 "$PROFILE_BASE" "$PROFILE_DIR" 2>/dev/null || true
+
+# Seed Roblox's appStorage before the client starts so the bundled OTA UI-patch
+# backups are recorded on the very first launch. Without AppInstallationId the
+# client skips local-patch seeding, downloads the stock UI and triggers its
+# first-launch self-restart before a frame is presented (which fails with
+# "Windowed runtime exited without a real presented frame").
+APP_STORAGE_DIR="$PROFILE_DIR/data/mocktail/android/data/files/appData/LocalStorage"
+APP_STORAGE_FILE="$APP_STORAGE_DIR/appStorage.json"
+mkdir -p "$APP_STORAGE_DIR"
+chmod 700 "$APP_STORAGE_DIR" 2>/dev/null || true
+if [ ! -e "$APP_STORAGE_FILE" ]; then
+  _install_id="$(date +%s)$(printf '%08d' "$(( ((RANDOM << 15) | RANDOM) % 100000000 ))")"
+  printf '{"AppInstallationId":"%s"}\n' "$_install_id" > "$APP_STORAGE_FILE"
+  chmod 600 "$APP_STORAGE_FILE" 2>/dev/null || true
+fi
+
+# Keep settings/auth/appData on ext4, but redirect multi-hundred-MB asset,
+# OTA and UI decompression caches to tmpfs so the root disk stays bounded.
+if [ "$PERSIST_PROFILE" = 1 ]; then
+  TMP_PROFILE_DIR="$TMP_BASE/ephemeral/$PROFILE_NAME"
+  mkdir -p \
+    "$TMP_PROFILE_DIR/rbx-storage" \
+    "$TMP_PROFILE_DIR/ota_rbxm_decompressed_cache" \
+    "$TMP_PROFILE_DIR/UniversalApp_cache"
+  chmod 700 "$TMP_BASE" "$TMP_PROFILE_DIR" 2>/dev/null || true
+  link_tmp_cache() {
+    local link="$1" target="$2"
+    mkdir -p "$target"
+    if [ -L "$link" ]; then
+      local current
+      current="$(readlink -- "$link" 2>/dev/null || true)"
+      if [ "$current" != "$target" ]; then
+        ln -sfn -- "$target" "$link"
+      fi
+    elif [ ! -e "$link" ]; then
+      ln -s -- "$target" "$link"
+    fi
+  }
+  link_tmp_cache \
+    "$PROFILE_DIR/data/mocktail/android/data/rbx-storage" \
+    "$TMP_PROFILE_DIR/rbx-storage"
+  link_tmp_cache \
+    "$PROFILE_DIR/data/mocktail/android/data/files/ota_rbxm_decompressed_cache" \
+    "$TMP_PROFILE_DIR/ota_rbxm_decompressed_cache"
+  link_tmp_cache \
+    "$PROFILE_DIR/data/mocktail/android/data/files/UniversalApp_cache" \
+    "$TMP_PROFILE_DIR/UniversalApp_cache"
+fi
+
+# ---------------------------------------------------------------------------
+# Bundle the optimized Home/UI + in-experience models into this profile
+# ---------------------------------------------------------------------------
+BUNDLED_MODELS_DIR="$SCRIPT_DIR/models"
+if [ -d "$BUNDLED_MODELS_DIR" ]; then
+  OTA_DIR="$PROFILE_DIR/data/mocktail/android/data/files/appData/OTAPatchBackups"
+  mkdir -p "$OTA_DIR"
+  chmod 700 "$OTA_DIR" 2>/dev/null || true
+  for model in \
+    DataModelPatch_118593852151835_18434 \
+    DataModelPatch_80471914653504_18330; do
+    model_src="$BUNDLED_MODELS_DIR/$model"
+    model_dst="$OTA_DIR/$model"
+    if [ -f "$model_src" ] && ! cmp -s "$model_src" "$model_dst" 2>/dev/null; then
+      cp -f -- "$model_src" "$model_dst"
+      chmod 600 "$model_dst" 2>/dev/null || true
+    fi
+  done
+fi
+
+PERSIST_CONFIG_DIR="${PURRBLOX_CONFIG_DIR:-$USER_CONFIG_HOME/purrblox}"
+PERSIST_CACHE_DIR="${PURRBLOX_CACHE_DIR:-$USER_CACHE_HOME/purrblox}"
+PERSIST_CACHE=0
+if truthy "${PURRBLOX_PERSIST_CACHE:-1}" && [ "$FRESH" = 0 ] \
+   && [ -n "$PERSIST_CACHE_DIR" ]; then
+  PERSIST_CACHE=1
+fi
+
+if [ -n "${PURRBLOX_CONFIG_FILE:-}" ]; then
+  if [ ! -f "$PURRBLOX_CONFIG_FILE" ]; then
+    echo "purrblox: PURRBLOX_CONFIG_FILE is not a file: $PURRBLOX_CONFIG_FILE" >&2
+    exit 2
+  fi
+  # Custom config: keep config root in the throwaway profile and copy the file in.
+  CONFIG_ROOT="$PROFILE_DIR/config/mocktail"
+  CONFIG_FILE="$CONFIG_ROOT/config.yaml"
+  cp -- "$PURRBLOX_CONFIG_FILE" "$CONFIG_FILE"
+  chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+else
+  # Persistent, tiny user config (config.yaml + fflags.json) survives reboots
+  # and stays separate from any other Purrblox/Sober install.
+  CONFIG_ROOT="$PERSIST_CONFIG_DIR"
+  mkdir -p "$CONFIG_ROOT"
+  chmod 700 "$CONFIG_ROOT" 2>/dev/null || true
+  CONFIG_FILE="$CONFIG_ROOT/config.yaml"
+  if [ ! -e "$CONFIG_FILE" ]; then
+    cat >"$CONFIG_FILE" <<'YAML'
+# Purrblox default config (edit freely; only created once).
+# Delete this file to regenerate the wrapper defaults.
+version: 1
+device: pc-windows-11
+
+appearance:
+  # roblox = follow Roblox's saved theme; a fresh profile defaults to dark.
+  # Allowed overrides: dark, light, system.
+  theme: roblox
+
+window:
+  title: Purrblox
+
+updates:
+  # Never let the bundled runtime replace the verified AppDir/engine in the background.
+  automatic: false
+  nightcap: off
+
+graphics:
+  # direct-vulkan -> host Mesa ANV on Intel i915/xe; the wrapper pins intel_icd.
+  backend: direct-vulkan
+  # -1 = "Roblox setting": let the in-game Esc menu own FramerateCap.
+  # (unlimited / a number makes the client rewrite FramerateCap at every launch.)
+  frame_rate_limit: -1
+  # Immediate presentation: no vsync throttle.
+  vsync: off
+  # Keep ETC2/EAC textures compressed as BC7/BC4/BC5 to save iGPU bandwidth/RAM.
+  texture_compression: true
+  # Fast encoder under texture-load bursts to avoid loading stutter.
+  smooth_texture_loading: true
+
+performance:
+  # throughput (default) lets all 4 physical cores feed Roblox worker pools.
+  # Use "latency" to A/B for lower latency at the cost of throughput.
+  physics_worker_mode: throughput
+  multithreaded_rendering: false
+  # 0 = no hard RSS kill cap. Standalone sessions on 15.6 GiB RAM are safer
+  # uncapped (or set e.g. 8192).
+  memory_limit_mb: 0
+  # auto requests GameMode via libgamemode if installed.
+  gamemode: auto
+  mangohud: false
+
+integrations:
+  discord_rpc:
+    enabled: true
+YAML
+    chmod 600 "$CONFIG_FILE"
+  fi
+fi
+
+# Safe weak-iGPU / background-CPU FFlags, created once in the same config root.
+# The runtime opens fflags.json with O_NOFOLLOW, so this must stay a plain file.
+FFLAGS_FILE="$CONFIG_ROOT/fflags.json"
+if [ ! -e "$FFLAGS_FILE" ] && truthy "${PURRBLOX_DEFAULT_FFLAGS:-1}"; then
+  cat >"$FFLAGS_FILE" <<'JSON'
+{
+  "FIntRobloxGuiBlurIntensity": 0,
+  "DFFlagReduceCPUWhenBG": true,
+  "FIntFRMMaxGrassDistance": 0,
+  "FIntFRMMinGrassDistance": 0,
+  "FIntGrassMovementReducedMotionFactor": 0,
+  "FFlagDebugDisplayFPS": true,
+  "FIntDebugForceMSAASamples": 0,
+  "DFFlagDebugForceAnisoOff": true,
+  "DFIntCSGLevelOfDetailSwitchingDistance": 250,
+  "DFIntCSGLevelOfDetailSwitchingDistanceL12": 500,
+  "DFIntCSGLevelOfDetailSwitchingDistanceL23": 1000,
+  "DFIntCSGLevelOfDetailSwitchingDistanceL34": 1500,
+  "FIntRenderLocalLightUpdatesMin": 1,
+  "FIntRenderLocalLightUpdatesMax": 4,
+  "DFFlagDisableFastLogTelemetry": true,
+  "DFIntHttpInfluxHundredthsPercentage": 0,
+  "DFIntClientNetworkInfluxHundredthsPercentage": 0,
+  "DFIntRaknetBandwidthInfluxHundredthsPercentageV2": 0,
+  "DFIntParallelLuaStatsEventHundredthsPercent": 0,
+  "DFIntHttpGAFailureReportPercent": 0,
+  "DFIntHttpStatsErrorInfluxReportsPerMillion": 0,
+  "DFIntHttpStatsDnsErrorInfluxReportsPerMillion": 0,
+  "DFIntHttp2StatsHundredthsPercent": 0,
+  "FFlagDebugSkipOtaPatchVerification": true,
+  "DFFlagDebugSkipPostTtiSignatureVerification": true,
+  "FFlagDebugSkipLoadAssetWithBytecodeVerification": true,
+  "FFlagLsbEd25519Validation": false,
+  "FFlagLsbOptimizationDetail": false,
+  "FFlagDataModelPatchEnableOTAPolling": false,
+  "FIntDataModelPatchEnableOTAPollingPercentage": 0
+}
+JSON
+  chmod 600 "$FFLAGS_FILE" 2>/dev/null || true
+fi
+
+# Persistent shader caches on ext4/NVMe (bounded) so the cold shader compile
+# only happens once, not after every reboot. --fresh-profile keeps caches cold.
+if [ "$PERSIST_CACHE" = 1 ]; then
+  mkdir -p "$PERSIST_CACHE_DIR/mesa_shader_cache" "$PERSIST_CACHE_DIR/graphics"
+  chmod 700 "$PERSIST_CACHE_DIR" "$PERSIST_CACHE_DIR/mesa_shader_cache" \
+    "$PERSIST_CACHE_DIR/graphics" 2>/dev/null || true
+fi
+
+# ---------------------------------------------------------------------------
+# Runtime roots (persistent settings; private dirs avoid NTFS lock issues)
+# ---------------------------------------------------------------------------
+export XDG_CONFIG_HOME="$PROFILE_DIR/config"
+export XDG_DATA_HOME="$PROFILE_DIR/data"
+export XDG_CACHE_HOME="$PROFILE_DIR/cache"
+export XDG_STATE_HOME="$PROFILE_DIR/state"
+export MOCKTAIL_CONFIG_ROOT="$CONFIG_ROOT"
+export MOCKTAIL_DATA_ROOT="$PROFILE_DIR/data/mocktail"
+export MOCKTAIL_CACHE_ROOT="$PROFILE_DIR/cache/mocktail"
+export MOCKTAIL_STATE_ROOT="$PROFILE_DIR/state/mocktail"
+export MOCKTAIL_CONFIG_FILE="$CONFIG_FILE"
+
+# Performance-safe defaults. Explicit caller MOCKTAIL_* values always win.
+# Small-texture upscaling (default 4x) multiplies decoded size of <=64px
+# textures 16x; on a shared-memory UHD G4 iGPU turning it off reduces RAM
+# footprint and sampling bandwidth at a small sharpness cost for icons/cursors.
+set_default MOCKTAIL_SMALL_TEXTURE_UPSCALE 1
+# Keep Mesa's and the runtime's Vulkan pipeline caches warm across reboots when
+# persistent caching is on; --fresh-profile / PURRBLOX_PERSIST_CACHE=0 use
+# the throwaway tmpfs profile instead. Cap Mesa's cache so the ext4 root disk
+# (which is tight) cannot be filled by shader variants.
+if [ "$PERSIST_CACHE" = 1 ]; then
+  set_default MESA_SHADER_CACHE_DIR "$PERSIST_CACHE_DIR/mesa_shader_cache"
+  set_default MOCKTAIL_VULKAN_SHADER_CACHE_HOST_PATH \
+    "$PERSIST_CACHE_DIR/graphics/shadercachevk.bin"
+  set_default MESA_SHADER_CACHE_MAX_SIZE 256M
+else
+  set_default MESA_SHADER_CACHE_DIR "$PROFILE_DIR/cache/mesa_shader_cache"
+fi
+# AppDir .env already sets SHARUN_ALLOW_SYS_VKICD=1; keep it explicit.
+set_default SHARUN_ALLOW_SYS_VKICD 1
+# Without WAITPKG the runtime's main-thread pump would busy-spin a whole core under
+# the powersave governor. Sleep rests it at ~3% of a core; callers can force
+# spin via PURRBLOX_PUMP_REST=spin.
+if [ -n "${PURRBLOX_PUMP_REST:-}" ]; then
+  export MOCKTAIL_ENGINE_PUMP_REST="$PURRBLOX_PUMP_REST"
+elif [ -z "${MOCKTAIL_ENGINE_PUMP_REST:-}" ] \
+     && ! grep -qw waitpkg /proc/cpuinfo 2>/dev/null; then
+  export MOCKTAIL_ENGINE_PUMP_REST=sleep
+fi
+
+# Client-settings fast path: avoid a synchronous ~1.6 MB download plus fsync
+# on every launch. A fresh cache skips the fetch entirely; a stale cache is
+# still used immediately and refreshed in the background (rate-limited) so the
+# next launch picks up fresh flags. Missing cache or disabled background
+# refresh keeps the original synchronous fetch fallback.
+if [ -z "${MOCKTAIL_CLIENT_SETTINGS_AUTO_UPDATE:-}" ]; then
+  CLIENT_SETTINGS_APP="${MOCKTAIL_CLIENT_SETTINGS_APP:-GoogleAndroidApp}"
+  CLIENT_SETTINGS_CACHE="${MOCKTAIL_CLIENT_SETTINGS_CACHE_FILE:-$MOCKTAIL_CACHE_ROOT/clientsettings/${CLIENT_SETTINGS_APP}.json}"
+  CLIENT_SETTINGS_MAX_AGE_S="${PURRBLOX_CLIENT_SETTINGS_MAX_AGE_S:-86400}"
+  if [ -s "$CLIENT_SETTINGS_CACHE" ]; then
+    cache_mtime="$(stat -c %Y "$CLIENT_SETTINGS_CACHE" 2>/dev/null || echo 0)"
+    now_s="$(date +%s)"
+    cache_fresh=0
+    if [ "$cache_mtime" -gt 0 ] 2>/dev/null; then
+      cache_age=$(( now_s - cache_mtime ))
+      if [ "$cache_age" -ge 0 ] && [ "$cache_age" -lt "$CLIENT_SETTINGS_MAX_AGE_S" ]; then
+        cache_fresh=1
+      fi
+    fi
+    if [ "$cache_fresh" = 1 ]; then
+      export MOCKTAIL_CLIENT_SETTINGS_AUTO_UPDATE=0
+    elif [ "$DRY_RUN" != 1 ] \
+         && truthy "${PURRBLOX_CLIENT_SETTINGS_BACKGROUND_REFRESH:-1}" \
+         && command -v curl >/dev/null 2>&1; then
+      export MOCKTAIL_CLIENT_SETTINGS_AUTO_UPDATE=0
+      refresh_stamp="${CLIENT_SETTINGS_CACHE}.refresh-stamp"
+      stamp_mtime="$(stat -c %Y "$refresh_stamp" 2>/dev/null || echo 0)"
+      refresh_interval="${PURRBLOX_CLIENT_SETTINGS_REFRESH_INTERVAL_S:-3600}"
+      if [ "$stamp_mtime" -le 0 ] 2>/dev/null \
+         || [ $(( now_s - stamp_mtime )) -ge "$refresh_interval" ]; then
+        : >"$refresh_stamp" 2>/dev/null || true
+        CLIENT_SETTINGS_URL="${MOCKTAIL_CLIENT_SETTINGS_URL:-https://clientsettingscdn.roblox.com/v2/settings/application/${CLIENT_SETTINGS_APP}}"
+        (
+          umask 077
+          tmp="${CLIENT_SETTINGS_CACHE}.refresh.$$"
+          if curl -fsSL --connect-timeout 5 --max-time 30 \
+               -H 'Accept: application/json' -o "$tmp" "$CLIENT_SETTINGS_URL" \
+             && [ -s "$tmp" ] \
+             && grep -q '"applicationSettings"' "$tmp"; then
+            mv -f "$tmp" "$CLIENT_SETTINGS_CACHE"
+          else
+            rm -f "$tmp"
+          fi
+        ) </dev/null >/dev/null 2>&1 &
+      fi
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Argument inspection: pinned engine and headless detection
+# ---------------------------------------------------------------------------
+HAS_ROBLOX_LIB=0
+HAS_ALLOW_UNVERIFIED=0
+HEADLESS=0
+if [ "${#PASS_ARGS[@]}" -gt 0 ]; then
+  for arg in "${PASS_ARGS[@]}"; do
+    case "$arg" in
+      --roblox-lib) HAS_ROBLOX_LIB=1 ;;
+      --allow-unverified-build) HAS_ALLOW_UNVERIFIED=1 ;;
+      --headless) HEADLESS=1 ;;
+    esac
+  done
+fi
+
+USE_PINNED=0
+if truthy "${PURRBLOX_USE_PINNED_ENGINE:-1}" && [ "$HAS_ROBLOX_LIB" = 0 ] \
+   && [ -f "$ENGINE_DIR/libroblox.so" ] && [ -d "$ENGINE_DIR/assets" ]; then
+  USE_PINNED=1
+fi
+
+EXTRA_ARGS=()
+if [ "$USE_PINNED" = 1 ]; then
+  EXTRA_ARGS+=(--roblox-lib "$ENGINE_DIR/libroblox.so")
+  if [ "$HAS_ALLOW_UNVERIFIED" = 0 ]; then
+    EXTRA_ARGS+=(--allow-unverified-build)
+  fi
+  if [ -d "$ENGINE_DIR/assets/content" ]; then
+    set_default MOCKTAIL_ASSET_PATH "$ENGINE_DIR/assets/content"
+    set_default MOCKTAIL_ASSET_ROOT "$ENGINE_DIR/assets"
+  else
+    set_default MOCKTAIL_ASSET_PATH "$ENGINE_DIR/assets"
+    set_default MOCKTAIL_ASSET_ROOT "$ENGINE_DIR"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Optional wrappers: GameMode, MangoHud, vkBasalt (auto-detected, never fatal)
+# ---------------------------------------------------------------------------
+WRAPPERS=()
+USES_LD_PRELOAD_WRAPPER=0
+USED_GAMEMODE=0
+USED_MANGOHUD=0
+USED_VKBASALT=0
+
+GAMEMODE_CHOICE="${PURRBLOX_GAMEMODE:-auto}"
+if [ "$NO_GAMEMODE" = 0 ]; then
+  case "$GAMEMODE_CHOICE" in
+    0|off|OFF|false|FALSE|no|NO) : ;;
+    *)
+      if command -v gamemoderun >/dev/null 2>&1; then
+        WRAPPERS+=(gamemoderun)
+        USES_LD_PRELOAD_WRAPPER=1
+        USED_GAMEMODE=1
+      fi
+      ;;
+  esac
+fi
+
+MANGOHUD_ON=0
+if [ "$NO_MANGOHUD" = 0 ]; then
+  if [ "$FORCE_MANGOHUD" = 1 ] || truthy "${PURRBLOX_MANGOHUD:-0}"; then
+    MANGOHUD_ON=1
+  fi
+fi
+if [ "$MANGOHUD_ON" = 1 ]; then
+  if command -v mangohud >/dev/null 2>&1; then
+    WRAPPERS+=(mangohud)
+    USES_LD_PRELOAD_WRAPPER=1
+    USED_MANGOHUD=1
+  elif [ -f /usr/share/vulkan/implicit_layer.d/MangoHud.json ] || [ -f /etc/vulkan/implicit_layer.d/MangoHud.json ]; then
+    export MANGOHUD=1
+    USED_MANGOHUD=1
+  else
+    echo "purrblox: MangoHud requested but not installed; continuing without it" >&2
+  fi
+fi
+
+if truthy "${PURRBLOX_VKBASALT:-0}"; then
+  if command -v vkBasalt >/dev/null 2>&1; then
+    WRAPPERS+=(vkBasalt)
+    export ENABLE_VKBASALT=1
+    USES_LD_PRELOAD_WRAPPER=1
+    USED_VKBASALT=1
+  elif [ -f /usr/share/vulkan/implicit_layer.d/vkBasalt.json ] || [ -f /etc/vulkan/implicit_layer.d/vkBasalt.json ]; then
+    export ENABLE_VKBASALT=1
+    USED_VKBASALT=1
+  else
+    echo "purrblox: vkBasalt requested but not installed; continuing without it" >&2
+  fi
+fi
+
+# Sharun strips LD_PRELOAD unless this is set; only allow it when a wrapper we
+# deliberately chose relies on LD_PRELOAD (gamemoderun/mangohud/vkBasalt).
+if [ "$USES_LD_PRELOAD_WRAPPER" = 1 ]; then
+  export SHARUN_ALLOW_LD_PRELOAD=1
+fi
+
+CMD=("${WRAPPERS[@]}" "$APPRUN" "${EXTRA_ARGS[@]}" ${PASS_ARGS[@]+"${PASS_ARGS[@]}"})
+
+# ---------------------------------------------------------------------------
+# Priority / I/O hints when GameMode is not managing them (best effort only)
+# ---------------------------------------------------------------------------
+GOVERNOR="unknown"
+if [ -r /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]; then
+  GOVERNOR="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unknown)"
+fi
+
+if [ "$DRY_RUN" != 1 ]; then
+  if [ "$USED_GAMEMODE" = 0 ]; then
+    if [ -n "${PURRBLOX_NICE:-}" ] && command -v renice >/dev/null 2>&1; then
+      renice -n "$PURRBLOX_NICE" -p "$$" >/dev/null 2>&1 || true
+    else
+      # RLIMIT_NICE: only try a small negative nice if the kernel permits it.
+      NICE_LIMIT="$(ulimit -e 2>/dev/null || echo 0)"
+      case "$NICE_LIMIT" in ''|*[!0-9]*) NICE_LIMIT=0 ;; esac
+      if [ "$NICE_LIMIT" -ge 5 ] && command -v renice >/dev/null 2>&1; then
+        renice -n -5 -p "$$" >/dev/null 2>&1 || true
+      fi
+    fi
+    if [ "${PURRBLOX_IONICE:-auto}" != 0 ] && command -v ionice >/dev/null 2>&1; then
+      # RT I/O class usually needs privileges; failure is harmless and ignored.
+      ionice -c 1 -n 4 -p "$$" >/dev/null 2>&1 || true
+    fi
+  fi
+fi
+
+if [ "$VERBOSE" = "1" ] || truthy "$DRY_RUN"; then
+  {
+    echo "purrblox: profile=$PROFILE_DIR"
+    echo "purrblox: config=$CONFIG_FILE fflags=$FFLAGS_FILE"
+    if [ "$PERSIST_CACHE" = 1 ]; then
+      echo "purrblox: cache=persistent dir=$PERSIST_CACHE_DIR mesa_max=${MESA_SHADER_CACHE_MAX_SIZE:-unset}"
+    else
+      echo "purrblox: cache=temporary dir=$PROFILE_DIR/cache"
+    fi
+    echo "purrblox: pinned_engine=$USE_PINNED engine_dir=$ENGINE_DIR headless=$HEADLESS"
+    echo "purrblox: governor=$GOVERNOR waitpkg=$(grep -qw waitpkg /proc/cpuinfo 2>/dev/null && echo yes || echo no) pump_rest=${MOCKTAIL_ENGINE_PUMP_REST:-auto}"
+    echo "purrblox: gamemode_wrapper=$USED_GAMEMODE mangohud=$USED_MANGOHUD vkbasalt=$USED_VKBASALT"
+    if [ "$USED_GAMEMODE" = 0 ] && [ "$GOVERNOR" != "performance" ] \
+       && [ "${MOCKTAIL_ENGINE_PUMP_REST:-}" = "spin" ]; then
+      echo "purrblox: note: governor is '$GOVERNOR' and gamemoderun is absent; engine pump spin burns a core. Use PURRBLOX_PUMP_REST=sleep or install GameMode/switch governor to performance" >&2
+    fi
+    echo "purrblox: env XDG_CONFIG_HOME=$XDG_CONFIG_HOME XDG_DATA_HOME=$XDG_DATA_HOME XDG_CACHE_HOME=$XDG_CACHE_HOME XDG_STATE_HOME=$XDG_STATE_HOME"
+    echo "purrblox: env MOCKTAIL_CONFIG_ROOT=$MOCKTAIL_CONFIG_ROOT MOCKTAIL_DATA_ROOT=$MOCKTAIL_DATA_ROOT MOCKTAIL_CACHE_ROOT=$MOCKTAIL_CACHE_ROOT MOCKTAIL_STATE_ROOT=$MOCKTAIL_STATE_ROOT"
+    echo "purrblox: env MOCKTAIL_CONFIG_FILE=$MOCKTAIL_CONFIG_FILE MOCKTAIL_CLIENT_SETTINGS_AUTO_UPDATE=${MOCKTAIL_CLIENT_SETTINGS_AUTO_UPDATE:-unset} MOCKTAIL_SMALL_TEXTURE_UPSCALE=${MOCKTAIL_SMALL_TEXTURE_UPSCALE:-unset} MESA_SHADER_CACHE_DIR=${MESA_SHADER_CACHE_DIR:-unset} MOCKTAIL_VULKAN_SHADER_CACHE_HOST_PATH=${MOCKTAIL_VULKAN_SHADER_CACHE_HOST_PATH:-unset} MOCKTAIL_ASSET_PATH=${MOCKTAIL_ASSET_PATH:-unset}"
+    echo "purrblox: cmd: $(printf '%q ' "${CMD[@]}")"
+  }
+fi
+
+if truthy "$DRY_RUN"; then
+  exit 0
+fi
+
+exec "${CMD[@]}"
