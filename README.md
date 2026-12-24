@@ -15,7 +15,7 @@ A standalone, drop-in optimized build of [Nightcap](https://github.com/CoderDayt
 - **Default dark theme** — a fresh install opens in the dark theme; switch to Roblox's light theme to get the matching black-button light palette
 - **Safe performance defaults** — direct Vulkan, no vsync throttle, BC7/BC4/BC5 texture compression, fast texture loading, throughput worker mode, `MOCKTAIL_ENGINE_PUMP_REST=sleep`, FFlags for fewer background CPU/texture costs
 - **Standalone launcher** — persistent Roblox profile/settings on disk, large decompression caches ephemeral in `/tmp`, persistent bounded shader cache
-- **Automatic updates** — checks the latest GitHub release at launch (every 6 hours max), verifies `SHA256SUMS`, atomically replaces the bundle and relaunches; `--update` updates immediately, `--no-update` skips
+- **Automatic updates** — checks the latest GitHub release at launch (every 6 hours max), verifies `SHA256SUMS`, atomically replaces the bundle and relaunches; `--update` updates immediately, `--no-update` skips, and refreshes installed icons/desktop entry after updating
 - **Purrblox icon and `purrblox` / `nightcap` commands** — transparent-background app icon, app-menu entry, and installed `purrblox` plus `nightcap` commands
 
 ## Requirements
@@ -93,6 +93,8 @@ The theme has matching dark and light palettes. A fresh install defaults to dark
 ## Auto-update
 
 The launcher checks `purrguy/purrblox`'s latest GitHub release at most once every 6 hours, compares the release version with the bundle's `VERSION`, downloads `purrblox-linux-x86_64.zip` and `SHA256SUMS`, verifies the SHA-256, extracts to a temporary directory, atomically swaps the bundle (with rollback on failure) and relaunches. If any check fails, the current version keeps running.
+
+Installed copies also refresh their desktop entry and `purrblox` icons from the new bundle automatically, so icon and menu updates reach existing users without re-running `install.sh`. Set `PURRBLOX_SYNC_DESKTOP=0` to disable this.
 
 ## Repository contents
 

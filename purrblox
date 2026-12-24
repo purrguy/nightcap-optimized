@@ -70,6 +70,7 @@
 #   PURRBLOX_UPDATE_BASE_URL override release download base URL (testing)
 #   PURRBLOX_UPDATE_ASSET    release asset filename
 #   PURRBLOX_UPDATE_STAMP    override update-check timestamp file
+#   PURRBLOX_SYNC_DESKTOP   1 (default) refreshes installed icons/desktop entry
 #
 # Legacy NIGHTCAP_OPT_* spellings of these variables are accepted as aliases.
 #
@@ -342,8 +343,111 @@ run_update_check() {
   return 0
 }
 
+# Keep installed desktop integrations in sync with the bundle. This runs after
+# an auto-update (and on normal launches for installed copies) so icon/desktop
+# entry changes reach existing users without re-running install.sh.
+purrblox_sync_desktop_integration() {
+  if ! truthy "${PURRBLOX_SYNC_DESKTOP:-1}"; then return 0; fi
+  local data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+  local app_dir="$data_home/applications"
+  local icon_scalable="$data_home/icons/hicolor/scalable/apps"
+  local icon_512="$data_home/icons/hicolor/512x512/apps"
+  local desktop="$app_dir/purrblox.desktop"
+  local bin_dir="$HOME/.local/bin"
+  local installed=0
+  [ -e "$desktop" ] && installed=1
+  [ -e "$icon_scalable/purrblox.svg" ] && installed=1
+  [ -e "$icon_512/purrblox.png" ] && installed=1
+  [ -L "$bin_dir/purrblox" ] && installed=1
+  [ "$installed" = 1 ] || return 0
+
+  local changed=0
+  if [ -f "$SCRIPT_DIR/assets/purrblox.svg" ]; then
+    mkdir -p "$icon_scalable" 2>/dev/null || true
+    if [ ! -f "$icon_scalable/purrblox.svg" ] || ! cmp -s "$SCRIPT_DIR/assets/purrblox.svg" "$icon_scalable/purrblox.svg"; then
+      install -m 0644 "$SCRIPT_DIR/assets/purrblox.svg" "$icon_scalable/purrblox.svg" 2>/dev/null && changed=1 || true
+    fi
+  fi
+  if [ -f "$SCRIPT_DIR/assets/purrblox.png" ]; then
+    mkdir -p "$icon_512" 2>/dev/null || true
+    if [ ! -f "$icon_512/purrblox.png" ] || ! cmp -s "$SCRIPT_DIR/assets/purrblox.png" "$icon_512/purrblox.png"; then
+      install -m 0644 "$SCRIPT_DIR/assets/purrblox.png" "$icon_512/purrblox.png" 2>/dev/null && changed=1 || true
+    fi
+  fi
+
+  if [ -d "$bin_dir" ] || [ -L "$bin_dir/purrblox" ] || [ -e "$desktop" ]; then
+    mkdir -p "$bin_dir" 2>/dev/null || true
+    ln -sfn -- "$SCRIPT_DIR/purrblox" "$bin_dir/purrblox" 2>/dev/null || true
+    ln -sfn -- "$SCRIPT_DIR/purrblox" "$bin_dir/nightcap" 2>/dev/null || true
+    if [ -L "$bin_dir/nightcap-optimized" ]; then rm -f -- "$bin_dir/nightcap-optimized" 2>/dev/null || true; fi
+  fi
+
+  # Remove only the legacy project's own desktop entry/icons.
+  rm -f -- "$app_dir/nightcap-optimized.desktop" \
+           "$icon_scalable/nightcap-optimized.svg" \
+           "$icon_512/nightcap-optimized.png" 2>/dev/null || true
+
+  if [ -e "$desktop" ] || [ -e "$app_dir" ]; then
+    local exec_line="$SCRIPT_DIR/purrblox"
+    case "$exec_line" in
+      *" "*) exec_line="\"$exec_line\"" ;;
+    esac
+    local tmp_desktop
+    tmp_desktop="$(mktemp "$app_dir/.purrblox.desktop.XXXXXX" 2>/dev/null || true)"
+    if [ -n "$tmp_desktop" ]; then
+      cat >"$tmp_desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Purrblox
+GenericName=Roblox Player
+Comment=Standalone optimized Purrblox client for Roblox on Linux
+Exec=env MOCKTAIL_ENGINE_PUMP_REST=sleep $exec_line %u
+Path=$SCRIPT_DIR
+Icon=purrblox
+Terminal=false
+StartupNotify=true
+StartupWMClass=io.github.CoderDayton.nightcap
+Categories=Game;
+MimeType=x-scheme-handler/roblox;x-scheme-handler/roblox-player;
+Actions=play;settings;
+
+[Desktop Action play]
+Name=Play
+Exec=env MOCKTAIL_ENGINE_PUMP_REST=sleep $exec_line --play
+
+[Desktop Action settings]
+Name=Settings
+Exec=env MOCKTAIL_ENGINE_PUMP_REST=sleep $exec_line --settings
+EOF
+      chmod 644 "$tmp_desktop" 2>/dev/null || true
+      if [ ! -f "$desktop" ] || ! cmp -s "$tmp_desktop" "$desktop"; then
+        mv -f -- "$tmp_desktop" "$desktop" 2>/dev/null && changed=1 || rm -f -- "$tmp_desktop" 2>/dev/null || true
+      else
+        rm -f -- "$tmp_desktop" 2>/dev/null || true
+      fi
+    fi
+  fi
+
+  if [ "$changed" = 1 ]; then
+    if command -v update-desktop-database >/dev/null 2>&1; then
+      update-desktop-database "$app_dir" >/dev/null 2>&1 || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+      gtk-update-icon-cache -f -t "$data_home/icons/hicolor" >/dev/null 2>&1 || true
+    fi
+    if [ "$VERBOSE" = "1" ]; then
+      echo "purrblox: refreshed desktop entry/icons in $data_home" >&2
+    fi
+  fi
+  return 0
+}
+
 UPDATE_RC=0
 run_update_check "$FORCE_UPDATE" || UPDATE_RC=$?
+if [ "$DRY_RUN" != 1 ]; then
+  purrblox_sync_desktop_integration || true
+fi
 if [ "$FORCE_UPDATE" = 1 ]; then
   exit "$UPDATE_RC"
 fi
